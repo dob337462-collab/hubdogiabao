@@ -1,0 +1,497 @@
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+
+--// ====== CAU HINH NHANH ======
+local AUTO_START     = true  -- mo script la quay luon (khong can bat/tat toggle)
+local DEFAULT_TARGET = ""    -- dien san ten style neu muon, vd "Sanju" (hoac nhap trong GUI 1 lan, script se nho)
+local DEFAULT_LIMIT  = 10    -- so luot roll truoc khi Data Rollback
+local UI_TIMEOUT     = 0.5   -- toi da cho UI cap nhat style sau moi lan roll (giay)
+
+-- GUI rieng: khong can ModernV2 / thu vien UI ben ngoai.
+local Window = nil
+local notify = function() end
+
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local bootTime = os.clock()
+
+--// ====== TRANG THAI + LUU RIENG (de mo len la quay duoc ngay) ======
+local STATE_FILE = "TargetStyleRoll_state.json"
+
+local state = { target = DEFAULT_TARGET, spinType = "Normal", limit = DEFAULT_LIMIT }
+
+pcall(function()
+    if type(isfile) == "function" and isfile(STATE_FILE) then
+        local data = HttpService:JSONDecode(readfile(STATE_FILE))
+        if type(data) == "table" then
+            if type(data.target) == "string" and data.target ~= "" then state.target = data.target end
+            if data.spinType == "Normal" or data.spinType == "Lucky" then state.spinType = data.spinType end
+            if tonumber(data.limit) then state.limit = math.clamp(math.floor(tonumber(data.limit)), 1, 25) end
+        end
+    end
+end)
+
+local function saveState()
+    pcall(function()
+        if type(writefile) == "function" then
+            writefile(STATE_FILE, HttpService:JSONEncode(state))
+        end
+    end)
+end
+
+local autoSpin = false
+local spinType = state.spinType
+local targetStyle = state.target
+local rollbackLimit = state.limit
+local rollRunning = false
+local userStopped = false
+
+--// ====== TIEN ICH ======
+local function norm(s)
+    return (tostring(s or ""):lower():gsub("[^%w]", ""))
+end
+
+local function sameStyle(a, b)
+    local x, y = norm(a), norm(b)
+    return x ~= "" and x == y
+end
+
+-- Notification se duoc gan sau khi tao GUI.
+
+
+--// GET CURRENT STYLE
+local function getCurrentStyle()
+    local success, result = pcall(function()
+        return LocalPlayer.PlayerGui
+            .Interface
+            .Lobby
+            .Styles
+            .TopPanel
+            .DisplayName
+            .Text
+    end)
+
+    if success then
+        return result
+    end
+
+    return nil
+end
+
+--// DATA ROLLBACK
+local function dataRollback()
+    local Remote = ReplicatedStorage
+        :WaitForChild("Packages")
+        :WaitForChild("_Index")
+        :WaitForChild("sleitnick_knit@1.7.0")
+        :WaitForChild("knit")
+        :WaitForChild("Services")
+        :WaitForChild("SettingsService")
+        :WaitForChild("RF")
+        :WaitForChild("UpdateKeybind")
+
+    local success, err = pcall(function()
+        Remote:InvokeServer(
+            "MouseButton1",
+            true,
+            "Spike\xE2\x80\x8B\x8F"
+        )
+    end)
+
+    return success, err
+end
+
+--// LAY REMOTE ROLL 1 LAN (khong tim lai moi luot)
+local function getRollRemote(timeout)
+    local ok, remote = pcall(function()
+        local svc = ReplicatedStorage
+            :WaitForChild("Packages", timeout)
+            :WaitForChild("_Index", timeout)
+            :WaitForChild("sleitnick_knit@1.7.0", timeout)
+            :WaitForChild("knit", timeout)
+            :WaitForChild("Services", timeout)
+            :WaitForChild("StyleService", timeout)
+        local RF = svc:WaitForChild("RF", timeout)
+        return RF:WaitForChild("Roll", timeout)
+    end)
+    if ok then return remote end
+    return nil
+end
+
+--// Neu server tra ve ten style thi dung luon, khong phai doi UI
+local function styleFromResult(...)
+    for i = 1, select("#", ...) do
+        local v = select(i, ...)
+        if type(v) == "string" and v ~= "" then
+            return v
+        end
+        if type(v) == "table" then
+            for _, key in ipairs({ "Style", "style", "Name", "name", "Result", "result" }) do
+                if type(v[key]) == "string" and v[key] ~= "" then
+                    return v[key]
+                end
+            end
+        end
+    end
+    return nil
+end
+
+--// Cho UI doi style, kiem tra MOI KHUNG HINH (khong sleep co dinh)
+local function waitStyleChange(prev, timeout)
+    local t0 = os.clock()
+    local s = getCurrentStyle()
+    while s == prev and autoSpin and (os.clock() - t0) < timeout do
+        RunService.Heartbeat:Wait()
+        s = getCurrentStyle()
+    end
+    return s
+end
+
+--// REJOIN
+local function rejoin()
+    autoSpin = false
+    task.wait(0.2)
+    pcall(function()
+        TeleportService:Teleport(game.PlaceId)
+    end)
+end
+
+--// ====== VONG ROLL NHANH ======
+-- tra ve: "found", style | "limit", so_luot | "nospins", so_luot | "stopped" | "error"
+local function runRolls()
+    local Roll = getRollRemote(10)
+    if not Roll then
+        notify("Roll Error", "Khong tim thay StyleService/Roll", 4)
+        return "error"
+    end
+
+    local maxRolls = rollbackLimit
+    local done, fails = 0, 0
+
+    while autoSpin and done < maxRolls do
+        local before = getCurrentStyle()
+        if sameStyle(before, targetStyle) then
+            return "found", before
+        end
+
+        local ok, r1, r2 = pcall(function()
+            return Roll:InvokeServer(spinType == "Lucky")
+        end)
+
+        if ok and r1 ~= false then
+            done = done + 1
+            fails = 0
+
+            local hint = styleFromResult(r1, r2)
+            if hint and sameStyle(hint, targetStyle) then
+                return "found", hint
+            end
+
+            local after
+            if hint and sameStyle(hint, before) then
+                after = before -- ra lai style cu, khong can doi UI
+            else
+                after = waitStyleChange(before, UI_TIMEOUT)
+            end
+
+            if sameStyle(after, targetStyle) then
+                return "found", after
+            end
+            -- chua trung: roll tiep NGAY, khong sleep
+        else
+            -- roll that bai (het luot / bi gioi han): thu lai nhanh vai lan roi coi nhu het luot
+            fails = fails + 1
+            if fails >= 3 then
+                return "nospins", done
+            end
+            task.wait(0.15)
+        end
+    end
+
+    if not autoSpin then
+        return "stopped"
+    end
+    return "limit", done
+end
+
+--// TARGET ROLL
+local function startTargetRoll()
+    if rollRunning then return end
+
+    if targetStyle == "" then
+        autoSpin = false
+        notify("Target Style", "Chua co ten Style! Nhap ten roi bat Auto Target Roll.", 4)
+        return
+    end
+
+    rollRunning = true
+
+    task.spawn(function()
+        local okRun, status, info = pcall(runRolls)
+        rollRunning = false
+
+        if not okRun then
+            autoSpin = false
+            if refreshControls then refreshControls() end
+            notify("Roll Error", tostring(status), 4)
+            return
+        end
+
+        if status == "found" then
+            autoSpin = false
+            if refreshControls then refreshControls() end
+            notify("Target Obtained!", tostring(info), 5)
+            return
+        end
+
+        if status == "limit" or status == "nospins" then
+            if (info or 0) == 0 then
+                -- chua roll duoc lan nao: khong rollback de tranh rejoin vo han
+                autoSpin = false
+                if refreshControls then refreshControls() end
+                notify("Roll Error", "Khong roll duoc lan nao (het luot?)", 4)
+                return
+            end
+
+            if not autoSpin then return end -- da bam Stop: khong rollback/rejoin
+
+            notify("Target Not Found",
+                "Da roll " .. tostring(info) .. " lan. Data Rollback...", 3)
+
+            local success = dataRollback()
+            if not success then
+                autoSpin = false
+                notify("Data Rollback Failed", "Rollback remote failed.", 3)
+                return
+            end
+
+            if not autoSpin then return end -- bam Stop luc dang rollback: khong rejoin
+
+            notify("Rejoining", "Rollback xong. Rejoining...", 3)
+            rejoin()
+            return
+        elseif status == "error" then
+            autoSpin = false
+            if refreshControls then refreshControls() end
+        end
+        -- "stopped": khong lam gi them
+    end)
+end
+
+--// STOP + RESET: dung ngay va xoa moi cai dat da luu
+local function stopAndReset()
+    userStopped = true
+    autoSpin = false -- vong roll dung ngay sau luot dang chay (khong rollback, khong rejoin)
+
+    targetStyle = ""
+    spinType = "Normal"
+    rollbackLimit = DEFAULT_LIMIT
+    state.target = ""
+    state.spinType = "Normal"
+    state.limit = DEFAULT_LIMIT
+
+    -- xoa file luu rieng (de lan mo sau khong tu quay)
+    pcall(function()
+        if type(isfile) == "function" and type(delfile) == "function" and isfile(STATE_FILE) then
+            delfile(STATE_FILE)
+        elseif type(writefile) == "function" then
+            writefile(STATE_FILE, "{}")
+        end
+    end)
+
+    if refreshControls then refreshControls() end
+    notify("Stop & Reset", "Da dung va reset moi cai dat", 3)
+end
+
+--// ====== GUI DARK PREMIUM (ScreenGui rieng) ======
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local playerGui = Players.LocalPlayer:WaitForChild("PlayerGui")
+
+pcall(function()
+    local old = playerGui:FindFirstChild("TargetStyleRollGUI")
+    if old then old:Destroy() end
+end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "TargetStyleRollGUI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = playerGui
+
+local function make(class, props, parent)
+    local obj = Instance.new(class)
+    for k, v in pairs(props or {}) do obj[k] = v end
+    obj.Parent = parent
+    return obj
+end
+
+local purple = Color3.fromRGB(151, 91, 255)
+local panel = Color3.fromRGB(19, 19, 27)
+local panel2 = Color3.fromRGB(29, 28, 40)
+local muted = Color3.fromRGB(165, 162, 180)
+local white = Color3.fromRGB(245, 243, 255)
+
+local main = make("Frame", {
+    Name = "Main", Size = UDim2.fromOffset(430, 350),
+    Position = UDim2.new(0.5, -215, 0.5, -175),
+    BackgroundColor3 = panel, BorderSizePixel = 0,
+}, gui)
+make("UICorner", {CornerRadius = UDim.new(0, 13)}, main)
+make("UIStroke", {Color = Color3.fromRGB(77, 58, 112), Thickness = 1.2, Transparency = 0.15}, main)
+
+local top = make("Frame", {Size = UDim2.new(1, 0, 0, 58), BackgroundColor3 = Color3.fromRGB(27, 23, 39), BorderSizePixel = 0}, main)
+make("UICorner", {CornerRadius = UDim.new(0, 13)}, top)
+make("Frame", {Position = UDim2.new(0, 0, 1, -13), Size = UDim2.new(1, 0, 0, 13), BackgroundColor3 = Color3.fromRGB(27, 23, 39), BorderSizePixel = 0}, top)
+make("TextLabel", {BackgroundTransparency = 1, Position = UDim2.fromOffset(17, 8), Size = UDim2.new(1, -65, 0, 24), Font = Enum.Font.GothamBold, Text = "TARGET STYLE ROLL", TextColor3 = white, TextSize = 16, TextXAlignment = Enum.TextXAlignment.Left}, top)
+make("TextLabel", {BackgroundTransparency = 1, Position = UDim2.fromOffset(18, 31), Size = UDim2.new(1, -70, 0, 16), Font = Enum.Font.Gotham, Text = "VOLLEYBALL LEGENDS  •  DARK PREMIUM", TextColor3 = muted, TextSize = 9, TextXAlignment = Enum.TextXAlignment.Left}, top)
+local close = make("TextButton", {Position = UDim2.new(1, -42, 0, 13), Size = UDim2.fromOffset(28, 28), BackgroundColor3 = Color3.fromRGB(60, 43, 77), Text = "×", TextColor3 = white, TextSize = 20, Font = Enum.Font.GothamBold, BorderSizePixel = 0}, top)
+make("UICorner", {CornerRadius = UDim.new(0, 8)}, close)
+close.MouseButton1Click:Connect(function() userStopped = true; autoSpin = false; gui:Destroy() end)
+
+-- Keo cua so bang thanh tieu de
+local dragging, dragStart, startPos
+ top.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true; dragStart = input.Position; startPos = main.Position
+        input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+local nav = make("Frame", {Position = UDim2.fromOffset(12, 69), Size = UDim2.new(1, -24, 0, 34), BackgroundTransparency = 1}, main)
+local function tabButton(label, x)
+    local b = make("TextButton", {Position = UDim2.fromOffset(x, 0), Size = UDim2.fromOffset(120, 31), BackgroundColor3 = panel2, Text = label, TextColor3 = muted, TextSize = 11, Font = Enum.Font.GothamSemibold, BorderSizePixel = 0}, nav)
+    make("UICorner", {CornerRadius = UDim.new(0, 8)}, b)
+    return b
+end
+local rollTab = tabButton("◈  TARGET ROLL", 0)
+local settingsTab = tabButton("⚙  SETTINGS", 128)
+local content = make("ScrollingFrame", {Position = UDim2.fromOffset(12, 111), Size = UDim2.new(1, -24, 1, -123), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = purple, CanvasSize = UDim2.new(0,0,0,0)}, main)
+local layout = make("UIListLayout", {Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder}, content)
+layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() content.CanvasSize = UDim2.new(0, 0, 0, layout.AbsoluteContentSize.Y + 8) end)
+
+local function clearContent()
+    for _, child in ipairs(content:GetChildren()) do if child ~= layout then child:Destroy() end end
+end
+local function section(text)
+    make("TextLabel", {Size = UDim2.new(1, -4, 0, 20), BackgroundTransparency = 1, Text = text, TextColor3 = purple, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, content)
+end
+local function rowFrame(height)
+    local f = make("Frame", {Size = UDim2.new(1, -4, 0, height), BackgroundColor3 = panel2, BorderSizePixel = 0}, content)
+    make("UICorner", {CornerRadius = UDim.new(0, 9)}, f)
+    return f
+end
+local function addLabel(parent, text)
+    make("TextLabel", {Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0.48, -10, 1, 0), BackgroundTransparency = 1, Text = text, TextColor3 = white, TextSize = 11, Font = Enum.Font.GothamSemibold, TextXAlignment = Enum.TextXAlignment.Left}, parent)
+end
+local targetBox, spinButton, limitButton, autoButton
+local function updateAutoButton()
+    if autoButton then
+        autoButton.Text = autoSpin and "ON  •  RUNNING" or "OFF  •  STOPPED"
+        autoButton.BackgroundColor3 = autoSpin and Color3.fromRGB(65, 45, 103) or Color3.fromRGB(48, 45, 58)
+    end
+end
+
+local function showRollTab()
+    clearContent(); rollTab.BackgroundColor3 = Color3.fromRGB(67, 47, 99); rollTab.TextColor3 = white
+    settingsTab.BackgroundColor3 = panel2; settingsTab.TextColor3 = muted
+    section("AUTO TARGET STYLE")
+    local r = rowFrame(48); addLabel(r, "Target Style")
+    targetBox = make("TextBox", {Position = UDim2.new(0.49, 0, 0.17, 0), Size = UDim2.new(0.47, -8, 0.66, 0), BackgroundColor3 = Color3.fromRGB(17, 17, 24), Text = targetStyle, PlaceholderText = "Enter style name...", PlaceholderColor3 = muted, TextColor3 = white, TextSize = 11, Font = Enum.Font.Gotham, ClearTextOnFocus = false, BorderSizePixel = 0}, r)
+    make("UICorner", {CornerRadius = UDim.new(0, 7)}, targetBox)
+    targetBox.FocusLost:Connect(function() targetStyle = targetBox.Text; state.target = targetStyle; saveState(); notify("Target Set", "Target: " .. targetStyle, 2) end)
+
+    local s = rowFrame(46); addLabel(s, "Spin Type")
+    spinButton = make("TextButton", {Position = UDim2.new(0.56, 0, 0.16, 0), Size = UDim2.new(0.40, -8, 0.68, 0), BackgroundColor3 = Color3.fromRGB(54, 42, 78), Text = spinType, TextColor3 = white, TextSize = 11, Font = Enum.Font.GothamBold, BorderSizePixel = 0}, s)
+    make("UICorner", {CornerRadius = UDim.new(0, 7)}, spinButton)
+    spinButton.MouseButton1Click:Connect(function() spinType = spinType == "Normal" and "Lucky" or "Normal"; state.spinType = spinType; spinButton.Text = spinType; saveState() end)
+
+    local l = rowFrame(46); addLabel(l, "Rolls Before Rollback")
+    limitButton = make("TextButton", {Position = UDim2.new(0.56, 0, 0.16, 0), Size = UDim2.new(0.40, -8, 0.68, 0), BackgroundColor3 = Color3.fromRGB(54, 42, 78), Text = tostring(rollbackLimit), TextColor3 = white, TextSize = 11, Font = Enum.Font.GothamBold, BorderSizePixel = 0}, l)
+    make("UICorner", {CornerRadius = UDim.new(0, 7)}, limitButton)
+    limitButton.MouseButton1Click:Connect(function() rollbackLimit = rollbackLimit % 25 + 1; state.limit = rollbackLimit; limitButton.Text = tostring(rollbackLimit); saveState() end)
+
+    section("CONTROLS")
+    local a = rowFrame(48); addLabel(a, "Auto Target Roll")
+    autoButton = make("TextButton", {Position = UDim2.new(0.56, 0, 0.14, 0), Size = UDim2.new(0.40, -8, 0.72, 0), BackgroundColor3 = panel, TextColor3 = white, TextSize = 10, Font = Enum.Font.GothamBold, BorderSizePixel = 0}, a)
+    make("UICorner", {CornerRadius = UDim.new(0, 7)}, autoButton); updateAutoButton()
+    autoButton.MouseButton1Click:Connect(function()
+        local v = not autoSpin
+        if v == autoSpin then return end
+        autoSpin = v; updateAutoButton()
+        if v then startTargetRoll() else notify("Auto Target Roll", "STOPPED", 2) end
+    end)
+
+    local stop = make("TextButton", {Size = UDim2.new(1, -4, 0, 40), BackgroundColor3 = Color3.fromRGB(105, 49, 75), Text = "STOP  &  RESET", TextColor3 = white, TextSize = 11, Font = Enum.Font.GothamBold, BorderSizePixel = 0}, content)
+    make("UICorner", {CornerRadius = UDim.new(0, 9)}, stop); stop.MouseButton1Click:Connect(stopAndReset)
+    local rollback = make("TextButton", {Size = UDim2.new(1, -4, 0, 40), BackgroundColor3 = Color3.fromRGB(57, 47, 82), Text = "DATA ROLLBACK", TextColor3 = white, TextSize = 11, Font = Enum.Font.GothamBold, BorderSizePixel = 0}, content)
+    make("UICorner", {CornerRadius = UDim.new(0, 9)}, rollback)
+    rollback.MouseButton1Click:Connect(function() local success = dataRollback(); notify("Data Rollback", success and "Executed!" or "Failed!", 2) end)
+end
+
+local function showSettingsTab()
+    clearContent(); settingsTab.BackgroundColor3 = Color3.fromRGB(67, 47, 99); settingsTab.TextColor3 = white
+    rollTab.BackgroundColor3 = panel2; rollTab.TextColor3 = muted
+    section("CONFIGURATION")
+    local save = make("TextButton", {Size = UDim2.new(1, -4, 0, 42), BackgroundColor3 = panel2, Text = "SAVE CONFIG", TextColor3 = white, TextSize = 11, Font = Enum.Font.GothamBold, BorderSizePixel = 0}, content)
+    make("UICorner", {CornerRadius = UDim.new(0, 9)}, save); save.MouseButton1Click:Connect(function() saveState(); notify("Config Saved", "Settings saved!", 2) end)
+    local load = make("TextButton", {Size = UDim2.new(1, -4, 0, 42), BackgroundColor3 = panel2, Text = "LOAD CONFIG", TextColor3 = white, TextSize = 11, Font = Enum.Font.GothamBold, BorderSizePixel = 0}, content)
+    make("UICorner", {CornerRadius = UDim.new(0, 9)}, load); load.MouseButton1Click:Connect(function()
+        pcall(function() if type(isfile) == "function" and isfile(STATE_FILE) then local d = HttpService:JSONDecode(readfile(STATE_FILE)); if type(d) == "table" then targetStyle = tostring(d.target or targetStyle); spinType = d.spinType == "Lucky" and "Lucky" or "Normal"; rollbackLimit = math.clamp(math.floor(tonumber(d.limit) or DEFAULT_LIMIT), 1, 25); state = {target=targetStyle, spinType=spinType, limit=rollbackLimit} end end end)
+        showRollTab(); notify("Config Loaded", "Settings loaded!", 2)
+    end)
+    local reset = make("TextButton", {Size = UDim2.new(1, -4, 0, 42), BackgroundColor3 = Color3.fromRGB(105, 49, 75), Text = "RESET CONFIG", TextColor3 = white, TextSize = 11, Font = Enum.Font.GothamBold, BorderSizePixel = 0}, content)
+    make("UICorner", {CornerRadius = UDim.new(0, 9)}, reset); reset.MouseButton1Click:Connect(function() targetStyle = DEFAULT_TARGET; spinType = "Normal"; rollbackLimit = DEFAULT_LIMIT; state = {target=targetStyle, spinType=spinType, limit=rollbackLimit}; saveState(); showRollTab(); notify("Config Reset", "Settings reset!", 2) end)
+    section("INFORMATION")
+    make("TextLabel", {Size = UDim2.new(1, -4, 0, 42), BackgroundTransparency = 1, Text = "Drag the top bar to move this window. Tap the X to close the GUI.", TextColor3 = muted, TextSize = 10, Font = Enum.Font.Gotham, TextWrapped = true}, content)
+end
+
+function refreshControls()
+    if targetBox then targetBox.Text = targetStyle end
+    if spinButton then spinButton.Text = spinType end
+    if limitButton then limitButton.Text = tostring(rollbackLimit) end
+    updateAutoButton()
+end
+
+notify = function(title, message, duration)
+    pcall(function()
+        local toast = make("Frame", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -18, 0, 18), Size = UDim2.fromOffset(245, 66), BackgroundColor3 = panel2, BorderSizePixel = 0}, gui)
+        make("UICorner", {CornerRadius = UDim.new(0, 9)}, toast)
+        make("UIStroke", {Color = purple, Transparency = 0.25}, toast)
+        make("TextLabel", {Position = UDim2.fromOffset(11, 7), Size = UDim2.new(1, -20, 0, 19), BackgroundTransparency = 1, Text = tostring(title), TextColor3 = white, TextSize = 11, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, toast)
+        make("TextLabel", {Position = UDim2.fromOffset(11, 28), Size = UDim2.new(1, -20, 0, 30), BackgroundTransparency = 1, Text = tostring(message), TextColor3 = muted, TextSize = 10, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left}, toast)
+        task.delay(duration or 3, function() if toast and toast.Parent then toast:Destroy() end end)
+    end)
+end
+
+rollTab.MouseButton1Click:Connect(showRollTab)
+settingsTab.MouseButton1Click:Connect(showSettingsTab)
+showRollTab()
+
+--// ====== TU QUAY KHI MO SCRIPT ======
+if AUTO_START then
+    task.spawn(function()
+        task.wait(2) -- cho GUI va config nap xong
+        if rollRunning or userStopped then return end
+        if targetStyle == "" then
+            notify("Auto Start", "Chua co Target Style. Nhap ten 1 lan, lan sau se tu quay.", 5)
+            return
+        end
+        autoSpin = true
+        if refreshControls then refreshControls() end
+        startTargetRoll()
+    end)
+end
